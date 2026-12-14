@@ -1,6 +1,6 @@
 # WeChat `text_format` 增强
 
-本分支基于 ZeroClaw 官方 `v0.9.0`（基线 commit `6c78ba59bce6a3d5079cf0c0310488770e264ad4`），为个人微信 iLink Bot 增加出站文本格式选项。
+本分支基于 ZeroClaw 官方 `v0.9.1`（基线 commit `3dfe4a2932fcca1ba14b29137ecfdab5639ba048`），为个人微信 iLink Bot 增加出站文本格式选项。
 
 ## 行为
 
