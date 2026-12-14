@@ -22,6 +22,9 @@ GitHub Actions 工作流 `.github/workflows/wechat-enhanced.yml` 执行：
 1. `cargo fmt --all -- --check`
 2. `cargo check --locked -p zeroclaw-channels --features channel-wechat`
 3. `cargo test --locked -p zeroclaw-channels --features channel-wechat wechat`
-4. `cargo check --locked --features channel-wechat`
+4. `cargo build --locked -p zeroclaw --bin zeroclaw --features channel-wechat`
+5. 运行 `target/debug/zeroclaw --version` 并上传 Linux x86_64 测试包。
+
+测试包仅用于 GitHub runner 的构建验收，不是 OpenWrt 固件或部署包。模拟 iLink 测试验证发送内容，不验证微信客户端是否渲染 Markdown。
 
 本分支只包含源码、文档和 CI 配置，不包含微信账号状态、Token、Cookie、运行时数据库或个人聊天记录。

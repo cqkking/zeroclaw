@@ -17,26 +17,30 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   wechat-tests:
-    name: WeChat channel tests
+    name: WeChat channel tests and build
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
+          toolchain: 1.98.0
           components: rustfmt
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: .
-          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -47,5 +51,19 @@ jobs:
       - name: Run WeChat channel tests
         run: cargo test --locked -p zeroclaw-channels --features channel-wechat wechat
 
-      - name: Check root package with WeChat feature
-        run: cargo check --locked --features channel-wechat
+      - name: Build ZeroClaw with WeChat feature
+        run: cargo build --locked -p zeroclaw --bin zeroclaw --features channel-wechat
+
+      - name: Smoke-test the Linux binary
+        run: target/debug/zeroclaw --version
+
+      - name: Package the smoke-tested Linux binary
+        run: tar -czf zeroclaw-wechat-linux-x86_64-debug.tar.gz -C target/debug zeroclaw
+
+      - name: Upload the smoke-tested Linux binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-wechat-linux-x86_64-debug
+          path: zeroclaw-wechat-linux-x86_64-debug.tar.gz
+          if-no-files-found: error
+          retention-days: 7

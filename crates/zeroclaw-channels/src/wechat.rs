@@ -12,9 +12,9 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
-use zeroclaw_config::schema::WeChatTextFormat;
 #[cfg(test)]
 use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::WeChatTextFormat;
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
 
@@ -4482,11 +4482,24 @@ mod tests {
     }
 
     #[test]
-    fn markdown_text_format_defaults_to_plain_and_native_preserves_source() {
-        let input = "# Title\n**bold** [link](https://example.com)";
-        assert_eq!(markdown_to_plain_text(input), "Title\nbold link");
-        assert_eq!(WeChatTextFormat::default(), WeChatTextFormat::Plain);
-        assert_eq!(input, "# Title\n**bold** [link](https://example.com)");
+    fn markdown_to_plain_text_strips_common_formatting() {
+        let input = "# Title\n**bold** [link](https://example.com)\n\n```rust\nlet x = 1;\n```";
+        assert_eq!(
+            markdown_to_plain_text(input),
+            "Title\nbold link\n\nlet x = 1;"
+        );
+    }
+
+    #[test]
+    fn wechat_text_format_deserializes_and_defaults_to_plain() {
+        use zeroclaw_config::schema::WeChatConfig;
+
+        let default: WeChatConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(default.text_format, WeChatTextFormat::Plain);
+
+        let native: WeChatConfig = toml::from_str("text_format = \"native\"").unwrap();
+        assert_eq!(native.text_format, WeChatTextFormat::Native);
+        assert!(toml::from_str::<WeChatConfig>("text_format = \"unknown\"").is_err());
     }
 
     #[tokio::test]
