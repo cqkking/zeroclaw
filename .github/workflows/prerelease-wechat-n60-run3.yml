@@ -1,0 +1,74 @@
+name: Publish WeChat N60 RC from run 3
+
+on:
+  push:
+    branches: ['cqkking/prerelease-wechat-n60-run3']
+    paths: ['.github/workflows/prerelease-wechat-n60-run3.yml']
+
+permissions: {}
+
+concurrency:
+  group: wechat-n60-v0.9.1-rc.1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'cqkking/zeroclaw' && github.ref == 'refs/heads/cqkking/prerelease-wechat-n60-run3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_REPO: cqkking/zeroclaw
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: b339040f424200476c8c47fb835a8a56edf3f0fb
+      RUN_ID: '49441952768'
+      ARTIFACT_ID: '16835710152'
+      ZIP_SHA: 540bc65972bc881f977b62ff8ad5e2643f03c85c0b2ab3b3f62fdc840af9ed0b
+      TAG: wechat-n60-v0.9.1-rc.1
+      PACKAGE: zeroclaw-wechat-n60-aarch64-musl.tar.gz
+    steps:
+      - name: Verify the run and the original artifact, then publish a prerelease
+        shell: bash
+        run: |
+          work=$(mktemp -d)
+          cd "$work"
+
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" |
+            jq -e --arg source "$SOURCE" '.head_sha == $source and .conclusion == "success"' > /dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg source "$SOURCE" --arg zip_sha "$ZIP_SHA" --arg run_id "$RUN_ID" '
+              .name == "zeroclaw-wechat-n60-aarch64-musl" and .expired == false and
+              .digest == ("sha256:" + $zip_sha) and .workflow_run.head_sha == $source and
+              (.workflow_run.id | tostring) == $run_id' > /dev/null
+          curl --fail --silent --show-error --location --max-time 120 --proto '=https' --proto-redir '=https' \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            --output run3.zip "https://api.github.com/repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip"
+          printf '%s  run3.zip\n' "$ZIP_SHA" | sha256sum --check --strict
+          for name in "$PACKAGE" SOURCE_COMMIT SHA256SUMS; do
+            unzip -p run3.zip "$name" > "$name"
+          done
+          printf '%s\n' "$SOURCE" | cmp - SOURCE_COMMIT
+          sha256sum "$PACKAGE" | cmp - SHA256SUMS
+
+          # Stop rather than overwriting any existing tag or published release.
+          gh api --method GET "repos/$GH_REPO/git/matching-refs/tags/$TAG" |
+            jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref != $ref)' > /dev/null
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -e -s --arg tag "$TAG" 'all(.[][]; .tag_name != $tag)' > /dev/null
+
+          {
+            printf 'Unofficial N60 test build (AArch64 Linux, static musl) with the enhanced WeChat channel. Not a stable release.\n\n'
+            printf 'Source: `%s`. CI: https://github.com/%s/actions/runs/%s\n\n' "$SOURCE" "$GH_REPO" "$RUN_ID"
+            printf 'WeChat tests, ELF checks and QEMU version smoke test passed in CI. Not yet tested on an N60 router.\n\n'
+            printf 'Package checksum: `%s`\n' "$(cat SHA256SUMS)"
+          } > notes.md
+          gh release create "$TAG" "$PACKAGE" SHA256SUMS SOURCE_COMMIT \
+            --repo "$GH_REPO" --target "$SOURCE" --draft --prerelease --latest=false \
+            --title 'ZeroClaw 0.9.1 WeChat Enhanced for N60 (RC 1)' --notes-file notes.md
+          gh release view "$TAG" --repo "$GH_REPO" --json assets,isDraft,isPrerelease,targetCommitish |
+            jq -e --arg source "$SOURCE" --arg package "$PACKAGE" '
+              .isDraft and .isPrerelease and .targetCommitish == $source and
+              ([.assets[].name] | sort) == ([ $package, "SHA256SUMS", "SOURCE_COMMIT" ] | sort)' > /dev/null
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease --latest=false
