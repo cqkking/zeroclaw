@@ -2,7 +2,7 @@ name: WeChat enhanced tests
 
 on:
   push:
-    branches: ["kane/**", "main", "master"]
+    branches: ["kane/**", "cqkking/upgrade-v0.9.1-wechat-channel", "main", "master"]
   pull_request:
     branches: ["main", "master"]
   workflow_dispatch:
@@ -70,7 +70,7 @@ jobs:
 
   n60-candidate:
     name: N60 ARM64 musl candidate
-    if: startsWith(github.ref, 'refs/heads/kane/')
+    if: startsWith(github.ref, 'refs/heads/kane/') || github.ref == 'refs/heads/cqkking/upgrade-v0.9.1-wechat-channel'
     needs: wechat-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
