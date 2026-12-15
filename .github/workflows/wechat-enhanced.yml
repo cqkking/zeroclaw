@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
           toolchain: 1.98.0
           components: rustfmt
@@ -65,5 +65,66 @@ jobs:
         with:
           name: zeroclaw-wechat-linux-x86_64-debug
           path: zeroclaw-wechat-linux-x86_64-debug.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  n60-candidate:
+    name: N60 ARM64 musl candidate
+    if: startsWith(github.ref, 'refs/heads/kane/')
+    needs: wechat-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-unknown-linux-musl
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install the pinned cross tool and QEMU user emulator
+        run: |
+          bash scripts/ci/install_release_tool.sh cross
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Build the ARM64 musl candidate
+        run: cross build --locked --profile ci --jobs 2 -p zeroclaw --bin zeroclaw --features channel-wechat --target "$TARGET"
+
+      - name: Verify the ELF target and smoke-test the binary
+        shell: bash
+        run: |
+          binary="target/$TARGET/ci/zeroclaw"
+          export LC_ALL=C
+          readelf -hW "$binary" | grep -E 'Machine:[[:space:]]+AArch64$'
+          program_headers=$(readelf -lW "$binary")
+          dynamic_section=$(readelf -dW "$binary")
+          if grep -Eq '(^|[[:space:]])INTERP([[:space:]]|$)' <<< "$program_headers" ||
+             grep -Fq '(NEEDED)' <<< "$dynamic_section"; then
+            echo 'Expected a static binary with no ELF interpreter or shared-library dependencies' >&2
+            exit 1
+          fi
+          qemu-aarch64 "$binary" --version
+
+      - name: Package the candidate with its checksum and source revision
+        run: |
+          mkdir -p artifacts
+          printf '%s\n' "$GITHUB_SHA" > artifacts/SOURCE_COMMIT
+          tar -czf artifacts/zeroclaw-wechat-n60-aarch64-musl.tar.gz -C "target/$TARGET/ci" zeroclaw
+          cd artifacts
+          sha256sum zeroclaw-wechat-n60-aarch64-musl.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload the N60 candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-wechat-n60-aarch64-musl
+          path: artifacts/
           if-no-files-found: error
           retention-days: 7
