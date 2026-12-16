@@ -2,7 +2,7 @@ name: WeChat enhanced tests
 
 on:
   push:
-    branches: ["kane/**", "cqkking/upgrade-v0.9.1-wechat-channel", "main", "master"]
+    branches: ["kane/**", "cqkking/upgrade-v0.9.1-wechat-channel", "codex/decision2-routing", "main", "master"]
   pull_request:
     branches: ["main", "master"]
   workflow_dispatch:
@@ -51,6 +51,10 @@ jobs:
       - name: Run WeChat channel tests
         run: cargo test --locked -p zeroclaw-channels --features channel-wechat wechat
 
+      - name: Test Decision routing deadline and fallback
+        if: github.ref == 'refs/heads/codex/decision2-routing'
+        run: cargo test --locked -p zeroclaw-channels --features channel-wechat decision_routing::tests
+
       - name: Build ZeroClaw with WeChat feature
         run: cargo build --locked -p zeroclaw --bin zeroclaw --features channel-wechat
 
@@ -70,7 +74,7 @@ jobs:
 
   n60-candidate:
     name: N60 ARM64 musl candidate
-    if: startsWith(github.ref, 'refs/heads/kane/') || github.ref == 'refs/heads/cqkking/upgrade-v0.9.1-wechat-channel'
+    if: startsWith(github.ref, 'refs/heads/kane/') || github.ref == 'refs/heads/cqkking/upgrade-v0.9.1-wechat-channel' || github.ref == 'refs/heads/codex/decision2-routing'
     needs: wechat-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90

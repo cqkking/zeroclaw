@@ -5,6 +5,7 @@ pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
 pub mod consolidation;
+mod decision_routing;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
@@ -9687,6 +9688,9 @@ async fn process_channel_message_body(
     // Classify only the user's text. Media markers and later enrichment are
     // transport context, not evidence that the request itself is complex.
     let effort_routing_content = effort_routing_classification_content(&msg.content);
+    let decision_text_only = msg.attachments.is_empty()
+        && msg.content.trim() == effort_routing_content.as_str()
+        && msg.subject.is_none();
 
     // ── Media pipeline: enrich inbound message with media annotations ──
     if ctx.media_pipeline.enabled && !msg.attachments.is_empty() {
@@ -9784,7 +9788,72 @@ async fn process_channel_message_body(
         .as_ref()
         .and_then(|agent| agent.resolved.effort_routing.as_ref());
 
-    if let Some(policy) = effort_policy {
+    let decision = runtime_defaults
+        .config
+        .decision_models
+        .get("wechat_fast_deep");
+    if let Some(decision) = decision.filter(|_| {
+        route.automatic
+            && msg.channel == "wechat"
+            && ctx.agent_alias.as_str() == "feimiao"
+            && effort_policy.is_none()
+    }) {
+        let config = runtime_defaults.config.as_ref();
+        let sender = normalize_peer_username(&msg.sender);
+        let authorized = !sender.is_empty()
+            && config
+                .channel_agent_scope_admins(
+                    &msg.channel,
+                    msg.channel_alias.as_deref().unwrap_or("default"),
+                    ctx.agent_alias.as_str(),
+                )
+                .iter()
+                .any(|peer| peer != "*" && normalize_peer_username(peer) == sender);
+        let fast = decision_routing::fast_route(config, &route.model_provider);
+        let started = Instant::now();
+        let local_deep = zeroclaw_runtime::agent::classifier::classify(
+            &config.query_classification,
+            &effort_routing_content,
+        )
+        .as_deref()
+            == Some("deep");
+        let reason = if !authorized
+            || msg.sender != msg.reply_target
+            || !decision_text_only
+            || local_deep
+            || !decision_routing::eligible_text(&effort_routing_content)
+        {
+            "local_guard"
+        } else if fast.is_none() {
+            "invalid_fast_route"
+        } else {
+            tokio::select! {
+                biased;
+                () = cancellation_token.cancelled() => "cancelled",
+                reason = decision_routing::select(decision, &effort_routing_content) => reason,
+            }
+        };
+        if let Some(fast) = fast.filter(|_| reason == "fast") {
+            route = ChannelRouteSelection {
+                model_provider: fast.model_provider.clone(),
+                model: fast.model.clone(),
+                automatic: true,
+                api_key: fast.api_key.clone(),
+            };
+        }
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "route_reason": reason,
+                    "model_provider": route.model_provider.as_str(),
+                    "model": route.model.as_str(),
+                    "decision_ms": started.elapsed().as_millis() as u64,
+                })
+            ),
+            "WeChat decision route selected"
+        );
+    } else if let Some(policy) = effort_policy {
         if route.automatic {
             let Some(selection) = zeroclaw_runtime::agent::eval::resolve_effort_route(
                 policy,
@@ -9834,8 +9903,9 @@ async fn process_channel_message_body(
                 "channel",
             );
         }
-    } else if let Some(hint) =
-        zeroclaw_runtime::agent::classifier::classify(&ctx.query_classification, &msg.content)
+    } else if route.automatic
+        && let Some(hint) =
+            zeroclaw_runtime::agent::classifier::classify(&ctx.query_classification, &msg.content)
         && let Some(matched_route) = ctx
             .model_routes
             .iter()
