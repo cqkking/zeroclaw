@@ -1,0 +1,74 @@
+name: Temporary WeChat N60 ARM64 build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build WeChat steering N60 ARM64 musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-unknown-linux-musl
+    steps:
+      - name: Check out exact steering source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install cross and QEMU
+        run: |
+          bash scripts/ci/install_release_tool.sh cross
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Build static ARM64 musl binary
+        run: |
+          cross build --locked --profile ci --jobs 2 \
+            -p zeroclaw --bin zeroclaw --features channel-wechat \
+            --target "$TARGET"
+
+      - name: Verify target and package deployment archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/ci/zeroclaw"
+          test -x "$binary"
+          export LC_ALL=C
+          readelf -hW "$binary" | grep -E 'Machine:[[:space:]]+AArch64$'
+          program_headers=$(readelf -lW "$binary")
+          dynamic_section=$(readelf -dW "$binary")
+          if grep -Eq '(^|[[:space:]])INTERP([[:space:]]|$)' <<< "$program_headers" ||
+             grep -Fq '(NEEDED)' <<< "$dynamic_section"; then
+            echo 'Expected a static binary with no ELF interpreter or shared-library dependencies' >&2
+            exit 1
+          fi
+          qemu-aarch64 "$binary" --version
+          mkdir -p artifacts
+          printf '%s\n' "$GITHUB_SHA" > artifacts/SOURCE_COMMIT
+          tar -czf artifacts/zeroclaw-wechat-steering-n60-aarch64-musl.tar.gz \
+            -C "target/$TARGET/ci" zeroclaw
+          cd artifacts
+          sha256sum zeroclaw-wechat-steering-n60-aarch64-musl.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload N60 deployment archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-wechat-steering-n60-aarch64-musl
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
