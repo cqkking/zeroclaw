@@ -2497,9 +2497,7 @@ impl WeChatChannel {
             to,
             vec![serde_json::json!({
                 "type": ITEM_TYPE_TEXT,
-                "text_item": {
-                    "text": markdown_to_plain_text(text)
-                }
+                "text_item": { "text": markdown_to_plain_text(text) }
             })],
             context_token,
         )

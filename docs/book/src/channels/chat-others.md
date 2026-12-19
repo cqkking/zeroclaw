@@ -24,7 +24,15 @@ The direct adapter is **macOS-only**. It sends through AppleScript automation an
 
 WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations.
 
-Configure it under an alias and bind that alias to an agent.
+Configure it under an alias and bind that alias to an agent. Mid-turn steering is opt-in per alias:
+
+```toml
+[channels.wechat.default]
+enabled = true
+steering = true
+```
+
+When enabled, an authorized sender can use `/steer <instruction>` or `/steer@bot <instruction>` to offer a follow-up to the currently running turn in the same conversation scope. Plain-text follow-ups are also eligible when an active turn exists. Steering is bounded and only applies to a running, non-cancelled turn; queued, completed, or unauthorized messages continue through the normal channel path. If the steering queue is full or closed, the message falls back to normal new-turn processing. The default is `false`, so existing aliases are unchanged. Apply changes through the normal configuration reload/restart path.
 
 ## WeCom (企业微信 / WeChat Work)
 

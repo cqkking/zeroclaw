@@ -12637,6 +12637,9 @@ async fn run_conversation_turn(
         Some(Arc::clone(&turn_lease)),
     )
     .await;
+    // The runtime owns receiver closure; publish session completion before
+    // releasing the registration so new messages immediately use fallback.
+    drop(steering_guard);
     drop(registration);
     dispatch_ownership.release();
     drop(execution_permit);
@@ -57977,6 +57980,26 @@ This is an example JSON object for profile settings."#;
                 .try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new("after"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn steering_queue_full_is_reported_for_normal_turn_fallback() {
+        let session = SteeringSession::new();
+        let _guard = session.start();
+
+        for index in 0..4 {
+            assert!(matches!(
+                session.try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new(
+                    format!("steer-{index}")
+                )),
+                Some(Ok(()))
+            ));
+        }
+
+        assert!(matches!(
+            session.try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new("overflow")),
+            Some(Err(tokio::sync::mpsc::error::TrySendError::Full(_)))
+        ));
     }
 
     #[test]
