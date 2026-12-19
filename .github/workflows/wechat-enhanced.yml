@@ -1,0 +1,187 @@
+name: WeChat enhanced tests
+
+on:
+  push:
+    branches: ["kane/**", "cqkking/**", "main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wechat-enhanced-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  wechat-tests:
+    name: WeChat channel tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: .
+
+      - name: Record Rust toolchain versions
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/wechat-rustfmt"
+          cargo_version=$(cargo --version)
+          rustfmt_version=$(rustfmt --version)
+          printf '%s\n' "$cargo_version" "$rustfmt_version" | tee "$RUNNER_TEMP/wechat-rustfmt/TOOLCHAIN_VERSIONS"
+          printf '::notice title=Rust toolchain versions::%s%%0A%s\n' "$cargo_version" "$rustfmt_version"
+
+      - name: Check formatting
+        id: formatting
+        shell: bash
+        run: |
+          fmt_log=$(mktemp)
+          if cargo fmt --all -- --check > "$fmt_log" 2>&1; then
+            cat "$fmt_log"
+          else
+            status=$?
+            cat "$fmt_log"
+            excerpt=$(head -c 3500 "$fmt_log")
+            excerpt=${excerpt//%/%25}
+            excerpt=${excerpt//$'\r'/%0D}
+            excerpt=${excerpt//$'\n'/%0A}
+            printf '::error title=rustfmt output::%s\n' "$excerpt"
+            exit "$status"
+          fi
+
+      - name: Generate a patch for formatting changes
+        id: formatting_patch
+        if: ${{ failure() && steps.formatting.outcome == 'failure' }}
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/wechat-rustfmt"
+          cargo fmt --all
+          git rev-parse HEAD > "$output/SOURCE_COMMIT"
+          git diff --binary HEAD -- '*.rs' > "$output/rustfmt.patch"
+          test -s "$output/rustfmt.patch"
+          (cd "$output" && sha256sum rustfmt.patch > SHA256SUMS)
+          # Small patches are also readable through the check-run annotations API.
+          if [ "$(wc -c < "$output/rustfmt.patch")" -le 18000 ]; then
+            printf '::notice title=rustfmt patch checksum::%s\n' "$(cat "$output/SHA256SUMS")"
+            part=0
+            while IFS= read -r chunk; do
+              part=$((part + 1))
+              printf '::notice title=rustfmt patch part %s (base64)::%s\n' "$part" "$chunk"
+            done < <(base64 -w 3000 "$output/rustfmt.patch")
+          fi
+
+      - name: Upload the formatting patch
+        if: ${{ failure() && steps.formatting_patch.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wechat-rustfmt-patch
+          path: ${{ runner.temp }}/wechat-rustfmt/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check WeChat channel with feature
+        run: cargo check --locked -p zeroclaw-channels --features channel-wechat
+
+      - name: Run WeChat channel tests
+        run: cargo test --locked -p zeroclaw-channels --features channel-wechat wechat
+
+      - name: Run runtime steering regression tests
+        run: cargo test --locked -p zeroclaw-runtime --lib steer
+
+      - name: Build ZeroClaw with WeChat feature
+        run: cargo build --locked -p zeroclaw --bin zeroclaw --features channel-wechat
+
+      - name: Smoke-test the Linux binary
+        run: target/debug/zeroclaw --version
+
+      - name: Package the smoke-tested Linux binary
+        run: tar -czf zeroclaw-wechat-linux-x86_64-debug.tar.gz -C target/debug zeroclaw
+
+      - name: Upload the smoke-tested Linux binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-wechat-linux-x86_64-debug
+          path: zeroclaw-wechat-linux-x86_64-debug.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  n60-candidate:
+    name: N60 ARM64 musl candidate
+    if: startsWith(github.ref, 'refs/heads/kane/') || startsWith(github.ref, 'refs/heads/cqkking/')
+    needs: wechat-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-unknown-linux-musl
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install the pinned cross tool and QEMU user emulator
+        run: |
+          bash scripts/ci/install_release_tool.sh cross
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Build the ARM64 musl candidate
+        run: cross build --locked --profile ci --jobs 2 -p zeroclaw --bin zeroclaw --features channel-wechat --target "$TARGET"
+
+      - name: Verify the ELF target and smoke-test the binary
+        shell: bash
+        run: |
+          binary="target/$TARGET/ci/zeroclaw"
+          export LC_ALL=C
+          readelf -hW "$binary" | grep -E 'Machine:[[:space:]]+AArch64$'
+          program_headers=$(readelf -lW "$binary")
+          dynamic_section=$(readelf -dW "$binary")
+          if grep -Eq '(^|[[:space:]])INTERP([[:space:]]|$)' <<< "$program_headers" ||
+             grep -Fq '(NEEDED)' <<< "$dynamic_section"; then
+            echo 'Expected a static binary with no ELF interpreter or shared-library dependencies' >&2
+            exit 1
+          fi
+          qemu-aarch64 "$binary" --version
+
+      - name: Package the candidate with its checksum and source revision
+        run: |
+          mkdir -p artifacts
+          printf '%s\n' "$GITHUB_SHA" > artifacts/SOURCE_COMMIT
+          tar -czf artifacts/zeroclaw-wechat-n60-aarch64-musl.tar.gz -C "target/$TARGET/ci" zeroclaw
+          cd artifacts
+          sha256sum zeroclaw-wechat-n60-aarch64-musl.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload the N60 candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-wechat-n60-aarch64-musl
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7

@@ -1696,10 +1696,210 @@ fn spawn_debounce_forwarder(
     (slot_rx, updates_tx)
 }
 
+type SteeringReceiver = tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::SteeringInput>;
+
+struct SteeringSession {
+    sender: tokio::sync::mpsc::Sender<zeroclaw_runtime::agent::SteeringInput>,
+    receiver: Mutex<Option<SteeringReceiver>>,
+    lifecycle: Mutex<()>,
+    running: AtomicBool,
+}
+
+impl SteeringSession {
+    fn new() -> Arc<Self> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        Arc::new(Self {
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            lifecycle: Mutex::new(()),
+            running: AtomicBool::new(false),
+        })
+    }
+
+    fn take_receiver(&self) -> Option<SteeringReceiver> {
+        self.receiver
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    /// Atomically verify that the turn is still running and enqueue its input.
+    ///
+    /// The lifecycle lock is shared with [`SteeringSessionGuard`]. Without it,
+    /// a completed turn could pass the `running` check immediately before its
+    /// guard closed the session, leaving a message in a receiver that no
+    /// longer belongs to a live turn.
+    fn start(self: &Arc<Self>) -> SteeringSessionGuard {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.running.store(true, Ordering::Release);
+        SteeringSessionGuard(Arc::clone(self))
+    }
+
+    fn try_send_if_running(
+        &self,
+        input: zeroclaw_runtime::agent::SteeringInput,
+    ) -> Option<
+        Result<(), tokio::sync::mpsc::error::TrySendError<zeroclaw_runtime::agent::SteeringInput>>,
+    > {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.sender.try_send(input))
+    }
+}
+
+struct SteeringSessionGuard(Arc<SteeringSession>);
+
+impl Drop for SteeringSessionGuard {
+    fn drop(&mut self) {
+        let _lifecycle = self
+            .0
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
+fn running_steering_sessions(states: &[InFlightSenderTaskState]) -> Vec<Arc<SteeringSession>> {
+    states
+        .iter()
+        .rev()
+        // A superseded turn may still be unwinding with its receiver marked
+        // running. It must not receive steering after cancellation, even if
+        // its successor is queued.
+        .filter(|state| !state.cancellation.is_cancelled())
+        .filter_map(|state| state.steering.clone())
+        .collect()
+}
+
+fn try_send_to_running_steering_sessions(
+    sessions: impl IntoIterator<Item = Arc<SteeringSession>>,
+    input: impl Fn() -> zeroclaw_runtime::agent::SteeringInput,
+) -> Option<
+    Result<(), tokio::sync::mpsc::error::TrySendError<zeroclaw_runtime::agent::SteeringInput>>,
+> {
+    for session in sessions {
+        let Some(result) = session.try_send_if_running(input()) else {
+            continue;
+        };
+        return Some(result);
+    }
+    None
+}
+
+/// Parse the explicit WeChat steering command and return its payload.
+///
+/// The command is intentionally channel-specific so existing runtime commands
+/// and ordinary messages on other channels keep their current semantics.
+fn parse_wechat_steering_command(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let command = parts.next()?.split('@').next()?;
+    if !command.eq_ignore_ascii_case("/steer") {
+        return None;
+    }
+
+    let payload = parts.next()?.trim();
+    (!payload.is_empty()).then(|| payload.to_string())
+}
+
+/// Route an eligible follow-up into the sender's currently running turn. The
+/// channel checks admission once before queueing and again when the runtime
+/// consumes the message through `SteeringInput::with_admission`.
+fn try_steer_running_turn(
+    in_flight: &Arc<Mutex<HashMap<String, Vec<InFlightSenderTaskState>>>>,
+    scope_key: &str,
+    channel: &Arc<dyn Channel>,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+    content: &str,
+) -> bool {
+    if msg.passive_context
+        || !msg.attachments.is_empty()
+        || !channel.sender_allowed_for_steering(&msg.sender)
+    {
+        return false;
+    }
+
+    let steering = {
+        let active = in_flight.lock().unwrap_or_else(|error| error.into_inner());
+        active
+            .get(scope_key)
+            .map(|states| running_steering_sessions(states))
+            .unwrap_or_default()
+    };
+    if steering.is_empty() {
+        return false;
+    }
+
+    let sender = msg.sender.clone();
+    let admission_channel = Arc::clone(channel);
+    let content = content.to_string();
+    let ingress = channel_ingress_context(msg);
+    let Some(send_result) = try_send_to_running_steering_sessions(steering, move || {
+        let sender = sender.clone();
+        let admission_channel = Arc::clone(&admission_channel);
+        zeroclaw_runtime::agent::SteeringInput::with_admission(
+            content.clone(),
+            Box::new(move || {
+                if admission_channel.sender_allowed_for_steering(&sender) {
+                    zeroclaw_runtime::agent::SteeringAdmission::Admitted(
+                        zeroclaw_runtime::agent::SteeringPosture::default(),
+                    )
+                } else {
+                    zeroclaw_runtime::agent::SteeringAdmission::Refused(
+                        "sender is no longer authorized to steer this turn".to_string(),
+                    )
+                }
+            }),
+        )
+        .with_ingress(ingress.clone())
+    }) else {
+        return false;
+    };
+
+    match send_result {
+        Ok(()) => {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "sender": msg.sender,
+                        "message_id": msg.id,
+                    })),
+                "channel message routed as steering input"
+            );
+            true
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "sender": msg.sender,
+                        "message_id": msg.id,
+                    })),
+                "running turn steering queue is full; processing message as a new turn"
+            );
+            false
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 #[derive(Clone)]
 struct InFlightSenderTaskState {
     task_id: u64,
     cancellation: CancellationToken,
+    steering: Option<Arc<SteeringSession>>,
     completion: Arc<InFlightTaskCompletion>,
     /// The debounce bucket this turn's payload is retained in for as long as
     /// its window is open. A turn killed before its window fires leaves that
@@ -8526,6 +8726,7 @@ async fn process_channel_message(
         delivery_message_id,
         inbound_content,
         None,
+        None,
     )
     .await;
 }
@@ -8536,6 +8737,7 @@ async fn process_channel_message_with_delivery_id(
     cancellation_token: CancellationToken,
     delivery_message_id: String,
     inbound_content: String,
+    steering: Option<SteeringReceiver>,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
 ) {
     if cancellation_token.is_cancelled() {
@@ -8564,6 +8766,7 @@ async fn process_channel_message_with_delivery_id(
                 composite_for_body,
                 delivery_message_id,
                 inbound_content,
+                steering,
                 turn_lease,
             )
             .await;
@@ -9525,6 +9728,7 @@ async fn process_channel_message_body(
     channel_composite: String,
     delivery_message_id: String,
     inbound_content: String,
+    mut steering: Option<SteeringReceiver>,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
 ) {
     ::zeroclaw_log::record!(
@@ -10779,7 +10983,7 @@ async fn process_channel_message_body(
                     .as_ref()
                     .map(|_| tool_receipts_collector.as_ref()),
                 event_tx: None,
-                steering: None,
+                steering: steering.as_mut(),
                 new_messages_out: None,
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
@@ -11960,6 +12164,9 @@ async fn register_inbound_turn(
         return None;
     }
 
+    let steering = find_channel_for_message(&ctx.channels_by_name, msg)
+        .filter(|channel| channel.sender_allowed_for_steering(&msg.sender))
+        .map(|_| SteeringSession::new());
     let interrupt_enabled = interrupt_on_new_message_enabled(ctx, msg);
     let scope_key = interruption_scope_key(msg);
     // The payload this turn is waiting with lives in its debounce bucket until
@@ -12002,6 +12209,7 @@ async fn register_inbound_turn(
         states.push(InFlightSenderTaskState {
             task_id,
             cancellation: cancellation.clone(),
+            steering: steering.clone(),
             completion: Arc::clone(&completion),
             debounce_key,
             superseded_completions,
@@ -12031,6 +12239,7 @@ async fn register_inbound_turn(
         task_id,
         cancellation,
         completion,
+        steering,
         superseded: previous,
         in_flight: Arc::clone(in_flight),
     })
@@ -12043,6 +12252,7 @@ struct TurnRegistration {
     task_id: u64,
     cancellation: CancellationToken,
     completion: Arc<InFlightTaskCompletion>,
+    steering: Option<Arc<SteeringSession>>,
     /// The in-flight turn this one interrupted, if `interrupt_on_new_message`
     /// is enabled for the channel. Awaited before this turn starts, together
     /// with that turn's own superseded chain: the immediate predecessor may
@@ -12094,6 +12304,7 @@ async fn run_conversation_turn(
             generation_cancel,
             delivery_message_id,
             inbound_content,
+            None,
             Some(Arc::clone(&turn_lease)),
         )
         .await;
@@ -12113,12 +12324,17 @@ async fn run_conversation_turn(
         return;
     }
 
+    let steering_guard = registration.steering.as_ref().map(SteeringSession::start);
+    let steering_receiver = steering_guard
+        .as_ref()
+        .and_then(|guard| guard.0.take_receiver());
     process_channel_message_with_delivery_id(
         ctx,
         msg,
         registration.cancellation.clone(),
         delivery_message_id,
         inbound_content,
+        steering_receiver,
         Some(Arc::clone(&turn_lease)),
     )
     .await;
@@ -13032,6 +13248,36 @@ async fn run_message_dispatch_loop_until_cancelled(
                 );
             }
             continue;
+        }
+
+        // A channel that supports steering may deliver a follow-up directly
+        // to its running turn. The explicit WeChat command strips `/steer`
+        // before delivery. Ordinary plain-text follow-ups retain the original
+        // opt-in behavior.
+        if !msg.passive_context {
+            let explicit_steering = if msg.channel == "wechat" {
+                parse_wechat_steering_command(&msg.content)
+            } else {
+                None
+            };
+            let steering_content = explicit_steering.as_deref().unwrap_or(&msg.content);
+            let should_try_steering =
+                explicit_steering.is_some() || !msg.content.trim_start().starts_with('/');
+            if should_try_steering {
+                let scope_key = interruption_scope_key(&msg);
+                if let Some(channel) =
+                    find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
+                    && try_steer_running_turn(
+                        &in_flight_by_sender,
+                        &scope_key,
+                        &channel,
+                        &msg,
+                        steering_content,
+                    )
+                {
+                    continue;
+                }
+            }
         }
 
         // ── Aggregate admission: refuse before retaining message data ───────
@@ -14189,12 +14435,14 @@ fn build_channel_by_id(
             };
             let workspace_dir = one_shot_channel_workspace_dir(&config, "wechat", &alias);
             Ok(Arc::new(
-                WeChatChannel::new(
+                WeChatChannel::new_with_options(
                     alias,
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
                     Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    wc.text_format,
+                    wc.steering,
                 )?
                 .with_persistence_authority(authority.clone())
                 .with_workspace_dir(workspace_dir),
@@ -16472,7 +16720,7 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("wechat", &alias))
         };
-        match WeChatChannel::new(
+        match WeChatChannel::new_with_options(
             alias.clone(),
             peer_resolver,
             wechat.api_base_url.clone(),
@@ -16480,6 +16728,8 @@ fn collect_configured_channels_with_authority(
             Some(WeChatChannel::resolve_state_dir(
                 wechat.state_dir.as_deref(),
             )),
+            wechat.text_format,
+            wechat.steering,
         ) {
             Ok(channel) => {
                 channels.push(ConfiguredChannel {
@@ -18563,12 +18813,13 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("wechat", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = WeChatChannel::new(
+            let ch = WeChatChannel::new_with_text_format(
                 alias,
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
                 Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
@@ -42850,6 +43101,7 @@ api_key = "other-key"
             task_id: 1,
             cancellation,
             completion: Arc::clone(&completion),
+            steering: None,
             superseded: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -47439,9 +47691,11 @@ api_key = "other-key"
             task_id: 1,
             cancellation: worker_token.clone(),
             completion: Arc::new(InFlightTaskCompletion::new()),
+            steering: None,
             superseded: Some(InFlightSenderTaskState {
                 task_id: 0,
                 cancellation: previous_token.clone(),
+                steering: None,
                 completion: Arc::clone(&previous_completion),
                 // No debounce window is open for this hand-built predecessor.
                 debounce_key: String::new(),
@@ -56286,6 +56540,141 @@ This is an example JSON object for profile settings."#;
             Ok(channel) => assert_eq!(channel.name(), "voice_call"),
             Err(e) => panic!("should succeed when voice-call is configured: {e}"),
         }
+    }
+
+    // ── WeChat steering command tests ──────────────────────────────────────
+
+    #[test]
+    fn parse_wechat_steering_command_extracts_payload() {
+        assert_eq!(
+            parse_wechat_steering_command("/steer please use the smaller model"),
+            Some("please use the smaller model".to_string())
+        );
+        assert_eq!(
+            parse_wechat_steering_command(" /STEER@daxi_bot  continue with the export "),
+            Some("continue with the export".to_string())
+        );
+        assert_eq!(
+            parse_wechat_steering_command("/steer /model use the configured route"),
+            Some("/model use the configured route".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_wechat_steering_command_rejects_empty_or_other_commands() {
+        assert_eq!(parse_wechat_steering_command("/steer"), None);
+        assert_eq!(parse_wechat_steering_command("/steer   "), None);
+        assert_eq!(parse_wechat_steering_command("steer continue"), None);
+        assert_eq!(parse_wechat_steering_command("/stop continue"), None);
+    }
+
+    #[test]
+    fn steering_session_rejects_input_after_turn_ends() {
+        let session = SteeringSession::new();
+
+        assert!(
+            session
+                .try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new("before"))
+                .is_none()
+        );
+
+        let guard = session.start();
+        assert!(matches!(
+            session.try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new("during")),
+            Some(Ok(()))
+        ));
+
+        drop(guard);
+        assert!(
+            session
+                .try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new("after"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn steering_skips_queued_sessions_and_uses_running_session() {
+        let running = SteeringSession::new();
+        let queued = SteeringSession::new();
+        let _guard = running.start();
+
+        let result =
+            try_send_to_running_steering_sessions([queued.clone(), running.clone()], || {
+                zeroclaw_runtime::agent::SteeringInput::new("during")
+            });
+
+        assert!(matches!(result, Some(Ok(()))));
+        assert_eq!(
+            running
+                .take_receiver()
+                .expect("running session receiver")
+                .try_recv()
+                .expect("steering input")
+                .text(),
+            "during"
+        );
+        assert!(
+            queued
+                .take_receiver()
+                .expect("queued session receiver")
+                .try_recv()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn steering_skips_cancelled_running_session() {
+        let cancellation = CancellationToken::new();
+        let running = SteeringSession::new();
+        let queued = SteeringSession::new();
+        let _running_guard = running.start();
+        let _queued_guard = queued.start();
+
+        let states = vec![
+            InFlightSenderTaskState {
+                task_id: 1,
+                cancellation: cancellation.clone(),
+                steering: Some(running.clone()),
+                completion: Arc::new(InFlightTaskCompletion::new()),
+                debounce_key: "scope".to_string(),
+                superseded_completions: Vec::new(),
+            },
+            InFlightSenderTaskState {
+                task_id: 2,
+                cancellation: CancellationToken::new(),
+                steering: Some(queued.clone()),
+                completion: Arc::new(InFlightTaskCompletion::new()),
+                debounce_key: "scope".to_string(),
+                superseded_completions: Vec::new(),
+            },
+        ];
+        cancellation.cancel();
+
+        let sessions = running_steering_sessions(&states);
+        assert_eq!(sessions.len(), 1);
+        assert!(Arc::ptr_eq(&sessions[0], &queued));
+        assert!(matches!(
+            try_send_to_running_steering_sessions(sessions, || {
+                zeroclaw_runtime::agent::SteeringInput::new("successor")
+            },),
+            Some(Ok(()))
+        ));
+        assert!(
+            running
+                .take_receiver()
+                .expect("cancelled receiver")
+                .try_recv()
+                .is_err()
+        );
+        assert_eq!(
+            queued
+                .take_receiver()
+                .expect("successor receiver")
+                .try_recv()
+                .expect("steering input")
+                .text(),
+            "successor"
+        );
     }
 
     // ── is_stop_command tests ─────────────────────────────────────────────

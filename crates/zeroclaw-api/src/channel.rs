@@ -965,6 +965,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Re-check whether a sender may inject a message into an already running
+    /// turn. Channels that do not expose a live sender authorization check keep
+    /// the historical admission behavior.
+    fn sender_allowed_for_steering(&self, _sender: &str) -> bool {
+        false
+    }
+
     /// Check if channel is healthy
     async fn health_check(&self) -> bool {
         true
