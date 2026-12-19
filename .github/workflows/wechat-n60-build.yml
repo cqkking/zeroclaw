@@ -1,7 +1,6 @@
 name: Temporary WeChat N60 ARM64 build
 
-on:
-  workflow_dispatch:
+on: [workflow_dispatch]
 
 permissions:
   contents: read
@@ -72,3 +71,4 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 7
+
